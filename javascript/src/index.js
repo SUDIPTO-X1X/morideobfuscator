@@ -33,8 +33,18 @@ const SUPPORTED_AUDIO_MIME_TYPES = new Set([
 ]);
 const ANONYMOUS_CLIENT = "MWEB";
 const ANONYMOUS_DIRECT_CLIENT = "VISIONOS";
+const ANONYMOUS_NATIVE_CLIENTS = ["ANDROID_VR", "IOS"];
 const AUTHENTICATED_CLIENT = "WEB_CREATOR";
 const TRANSIENT_FAILURE_KINDS = new Set(["NETWORK", "TIMEOUT"]);
+const CLIENT_ROTATION_FAILURE_KINDS = new Set([
+  "NO_FORMAT",
+  "LOGIN_REQUIRED",
+  "UNAVAILABLE",
+  "DECIPHER",
+  "HTTP",
+  "PO_TOKEN",
+]);
+const REJECTED_STREAM_URL_STATUSES = new Set([401, 403, 404, 410]);
 const AUTHENTICATED_CLIENT_VERSION = "1.20260708.06.00";
 const CATALOG_DURATION_TOLERANCE_SECONDS = 2;
 const MAX_CATALOG_REPLACEMENT_CANDIDATES = 5;
@@ -401,6 +411,26 @@ function playbackTrackingUrl(info) {
   return normalizedString(info.page?.[0]?.playback_tracking?.videostats_playback_url);
 }
 
+async function ensureStreamUrlAccepted(url, headers, client) {
+  let response;
+  try {
+    response = await fetch(url.toString(), {
+      method: "HEAD",
+      headers: { ...headers, Range: "bytes=0-1" },
+    });
+  } catch {
+    // A failed probe is not proof that the stream URL is rejected; let the player decide.
+    return;
+  }
+  if (!REJECTED_STREAM_URL_STATUSES.has(response.status)) return;
+  const error = new Error(
+    `YouTube rejected the ${client} stream URL with HTTP ${response.status}`,
+  );
+  error.kind = "HTTP";
+  error.httpStatus = response.status;
+  throw error;
+}
+
 function playbackUserAgent(youtube, client) {
   const clientUserAgent = Constants.CLIENTS[client]?.USER_AGENT ||
     Object.values(Constants.CLIENTS).find((candidate) => candidate.NAME === client)?.USER_AGENT;
@@ -620,11 +650,22 @@ async function resolveCatalogReplacement(youtube, request, sourceInfo) {
 async function resolveWithClient(youtube, request, client, preparedInfo) {
   const supportsGvsPoToken = client === AUTHENTICATED_CLIENT || client === ANONYMOUS_CLIENT;
   if (supportsGvsPoToken && !preparedInfo) await ensurePlayerMetadata(youtube);
-  const info = preparedInfo ||
-    await youtube.getBasicInfo(request.mediaId, {
-      client,
-      po_token: supportsGvsPoToken ? normalizedString(request.videoPoToken) : undefined,
-    });
+  let info = preparedInfo;
+  if (!info) {
+    // youtubei.js otherwise copies the session PoToken into every player request, even for
+    // clients that do not use GVS tokens. A rejected anonymous token would then poison all
+    // fallback clients, so keep native client requests token-free.
+    const sessionPoToken = youtube.session?.po_token;
+    if (!supportsGvsPoToken && sessionPoToken) youtube.session.po_token = undefined;
+    try {
+      info = await youtube.getBasicInfo(request.mediaId, {
+        client,
+        po_token: supportsGvsPoToken ? normalizedString(request.videoPoToken) : undefined,
+      });
+    } finally {
+      if (!supportsGvsPoToken && sessionPoToken) youtube.session.po_token = sessionPoToken;
+    }
+  }
   const status = normalizedString(info.playability_status?.status);
   const reason = normalizedString(info.playability_status?.reason);
   if (status && status !== "OK") {
@@ -684,6 +725,9 @@ async function resolveWithClient(youtube, request, client, preparedInfo) {
   };
   const userAgent = playbackUserAgent(youtube, client);
   if (userAgent) headers["User-Agent"] = userAgent;
+  if (!parsedUrl.searchParams.get("pot")) {
+    await ensureStreamUrlAccepted(parsedUrl, headers, client);
+  }
   const audioConfig = info.player_config?.audio_config;
   return {
     url: parsedUrl.toString(),
@@ -715,17 +759,73 @@ async function resolveWithClients(youtube, request, clients) {
     try {
       return await resolveWithClient(youtube, request, client);
     } catch (error) {
+      const kind = failureKind(error);
       if (!primaryFailure) {
-        if (failureKind(error) !== "NO_FORMAT") throw error;
+        if (!CLIENT_ROTATION_FAILURE_KINDS.has(kind)) throw error;
         primaryFailure = error;
         continue;
       }
-      if (TRANSIENT_FAILURE_KINDS.has(failureKind(error))) throw error;
+      if (TRANSIENT_FAILURE_KINDS.has(kind)) throw error;
       primaryFailure.message = `${primaryFailure.message}; ${client}: ${failureMessage(error)}`;
-      if (failureKind(error) !== "NO_FORMAT") break;
+      if (!CLIENT_ROTATION_FAILURE_KINDS.has(kind)) break;
     }
   }
   throw primaryFailure;
+}
+
+function anonymousClients() {
+  return [...ANONYMOUS_NATIVE_CLIENTS, ANONYMOUS_DIRECT_CLIENT, ANONYMOUS_CLIENT];
+}
+
+function tokenlessRequest(request) {
+  return {
+    ...request,
+    sessionPoToken: null,
+    videoPoToken: null,
+  };
+}
+
+function hasAnonymousTokens(request) {
+  return Boolean(
+    normalizedString(request.sessionPoToken) || normalizedString(request.videoPoToken),
+  );
+}
+
+function combinedFailure(primary, secondary, label) {
+  const error = new Error(`${failureMessage(primary)}; ${label}: ${failureMessage(secondary)}`);
+  error.kind = failureKind(primary);
+  const httpStatus = httpStatusOf(primary);
+  if (httpStatus) error.httpStatus = httpStatus;
+  if (primary.videoInfo) error.videoInfo = primary.videoInfo;
+  return error;
+}
+
+async function resolveAnonymousWithTokenFallback(youtube, request) {
+  const clients = anonymousClients();
+  try {
+    return await resolveWithClients(youtube, request, clients);
+  } catch (error) {
+    const kind = failureKind(error);
+    if (
+      !hasAnonymousTokens(request) ||
+      !CLIENT_ROTATION_FAILURE_KINDS.has(kind) ||
+      kind === "UNAVAILABLE"
+    ) {
+      throw error;
+    }
+    const retryRequest = tokenlessRequest(request);
+    let retrySession;
+    try {
+      retrySession = await getSession(retryRequest);
+    } catch {
+      throw error;
+    }
+    try {
+      return await resolveWithClients(retrySession, retryRequest, clients);
+    } catch (retryError) {
+      throw combinedFailure(error, retryError, "without PoToken");
+    }
+  }
 }
 
 function parseRequest(requestJson) {
@@ -757,12 +857,11 @@ async function resolvePrepared(requestJson) {
       throw error;
     }
     const authenticated = Boolean(normalizedString(request.cookie));
-    const clients = authenticated
-      ? [AUTHENTICATED_CLIENT]
-      : [ANONYMOUS_CLIENT, ANONYMOUS_DIRECT_CLIENT];
     let value;
     try {
-      value = await resolveWithClients(session, request, clients);
+      value = authenticated
+        ? await resolveWithClients(session, request, [AUTHENTICATED_CLIENT])
+        : await resolveAnonymousWithTokenFallback(session, request);
     } catch (error) {
       if (failureKind(error) !== "UNAVAILABLE" || !error.videoInfo) throw error;
       value = await resolveCatalogReplacement(session, request, error.videoInfo);

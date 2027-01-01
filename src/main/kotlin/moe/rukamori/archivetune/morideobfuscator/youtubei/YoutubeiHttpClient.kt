@@ -423,6 +423,7 @@ internal class YoutubeiHttpClient(
                 "content-type",
                 "cookie",
                 "origin",
+                "range",
                 "referer",
                 "user-agent",
             )
