@@ -32,8 +32,7 @@ const SUPPORTED_AUDIO_MIME_TYPES = new Set([
   "audio/3gpp",
 ]);
 const ANONYMOUS_CLIENT = "MWEB";
-const ANONYMOUS_DIRECT_CLIENT = "VISIONOS";
-const ANONYMOUS_NATIVE_CLIENTS = ["ANDROID_VR", "IOS"];
+const ANONYMOUS_DIRECT_CLIENTS = ["IOS", "VISIONOS", "ANDROID_VR"];
 const AUTHENTICATED_CLIENT = "WEB_CREATOR";
 const TRANSIENT_FAILURE_KINDS = new Set(["NETWORK", "TIMEOUT"]);
 const CLIENT_ROTATION_FAILURE_KINDS = new Set([
@@ -44,7 +43,11 @@ const CLIENT_ROTATION_FAILURE_KINDS = new Set([
   "HTTP",
   "PO_TOKEN",
 ]);
-const REJECTED_STREAM_URL_STATUSES = new Set([401, 403, 404, 410]);
+const REJECTED_STREAM_URL_STATUSES = new Set([401, 403, 404, 410, 416]);
+// Must match CHUNK_LENGTH in app/src/main/kotlin/com/eargasm/music/playback/MusicService.kt.
+// ExoPlayer asks for a bounded range covering the whole file up to this size, and some
+// YouTube clients (for example ANDROID_VR) reject those large ranges with HTTP 403.
+const PLAYBACK_CHUNK_BYTES = 8 * 1024 * 1024;
 const AUTHENTICATED_CLIENT_VERSION = "1.20260708.06.00";
 const CATALOG_DURATION_TOLERANCE_SECONDS = 2;
 const MAX_CATALOG_REPLACEMENT_CANDIDATES = 5;
@@ -411,12 +414,20 @@ function playbackTrackingUrl(info) {
   return normalizedString(info.page?.[0]?.playback_tracking?.videostats_playback_url);
 }
 
-async function ensureStreamUrlAccepted(url, headers, client) {
+function playbackProbeRange(contentLength) {
+  const length = Number(contentLength);
+  if (!Number.isFinite(length) || length <= 0) return null;
+  return `bytes=0-${Math.min(length, PLAYBACK_CHUNK_BYTES) - 1}`;
+}
+
+async function ensureStreamUrlAccepted(url, headers, client, contentLength) {
+  const range = playbackProbeRange(contentLength);
+  const probeHeaders = range ? { ...headers, Range: range } : { ...headers };
   let response;
   try {
     response = await fetch(url.toString(), {
       method: "HEAD",
-      headers: { ...headers, Range: "bytes=0-1" },
+      headers: probeHeaders,
     });
   } catch {
     // A failed probe is not proof that the stream URL is rejected; let the player decide.
@@ -725,9 +736,7 @@ async function resolveWithClient(youtube, request, client, preparedInfo) {
   };
   const userAgent = playbackUserAgent(youtube, client);
   if (userAgent) headers["User-Agent"] = userAgent;
-  if (!parsedUrl.searchParams.get("pot")) {
-    await ensureStreamUrlAccepted(parsedUrl, headers, client);
-  }
+  await ensureStreamUrlAccepted(parsedUrl, headers, client, format.content_length);
   const audioConfig = info.player_config?.audio_config;
   return {
     url: parsedUrl.toString(),
@@ -774,7 +783,7 @@ async function resolveWithClients(youtube, request, clients) {
 }
 
 function anonymousClients() {
-  return [...ANONYMOUS_NATIVE_CLIENTS, ANONYMOUS_DIRECT_CLIENT, ANONYMOUS_CLIENT];
+  return [...ANONYMOUS_DIRECT_CLIENTS, ANONYMOUS_CLIENT];
 }
 
 function tokenlessRequest(request) {

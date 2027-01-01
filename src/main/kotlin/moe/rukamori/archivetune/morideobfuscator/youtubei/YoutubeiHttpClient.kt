@@ -121,7 +121,12 @@ internal class YoutubeiHttpClient(
                     redirected = true
                     return@await null
                 }
-                val responseBytes = value.readLimitedBody(MAX_RESPONSE_BYTES)
+                val responseBytes =
+                    if (method == "HEAD") {
+                        ByteArray(0)
+                    } else {
+                        value.readLimitedBody(MAX_RESPONSE_BYTES)
+                    }
                 JSONObject()
                     .put("ok", true)
                     .put("status", value.code)
